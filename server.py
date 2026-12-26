@@ -177,16 +177,18 @@ class Room:
         self.slots = [None] * MAX_ROOM      # Conn per slot; slot 0 = host
         self.slots[0] = host
         self.state = "lobby"               # lobby / playing
+        self.host = 0                      # slot of the host (moves to the next player if the host leaves)
         self.created = time.time()
 
     def members(self):
         return [c for c in self.slots if c is not None]
 
     def info(self):
-        return {"code": self.code, "state": self.state, "players": [
+        return {"code": self.code, "state": self.state, "host": self.host, "players": [
             {"slot": i, "code": c.account["code"], "name": c.account["name"],
              "avatar": c.account["profile"].get("avatar", ""), "ready": getattr(c, "ready", False),
-             "char": getattr(c, "char", "")} for i, c in enumerate(self.slots) if c is not None]}
+             "char": getattr(c, "char", ""), "meta": getattr(c, "meta", {})}
+            for i, c in enumerate(self.slots) if c is not None]}
 
 
 # ---------------------------------------------------------------- server
@@ -292,15 +294,12 @@ class Server:
         conn.slot = -1
         if not room.members():
             del self.rooms[room.code]
-        elif room.slots[0] is None:
-            # the host left: the room closes for everyone
-            for c in room.members():
-                c.room = None
-                c.slot = -1
-                await c.send({"t": "room_closed", "reason": "The host left the room."})
-            del self.rooms[room.code]
-            return
         else:
+            if room.slots[room.host] is None:
+                # the host left: the next player takes over
+                room.host = min(i for i, c in enumerate(room.slots) if c is not None)
+            if room.state == "playing" and len(room.members()) == 0:
+                room.state = "lobby"
             await self.room_broadcast(room)
         await self.notify_friends(conn.account)
 
@@ -419,8 +418,9 @@ class Server:
             if other is None and code in a["friends"]:
                 await conn.send({"t": "notice", "msg": "They haven't been online since the server last woke up."})
                 return
-            if other is None or (code not in a["friends"] and code != a["code"]):
-                await conn.send({"t": "notice", "msg": "You can only view friends' profiles."})
+            in_room = conn.room is not None and any(c.account["code"] == code for c in conn.room.members())
+            if other is None or (code not in a["friends"] and code != a["code"] and not in_room):
+                await conn.send({"t": "notice", "msg": "You can only view profiles of friends and people in your room."})
                 return
             e = self.friend_entry(code)
             await conn.send({"t": "profile", "code": code, "name": other["name"], "profile": other["profile"],
@@ -433,6 +433,7 @@ class Server:
             conn.slot = 0
             conn.ready = False
             conn.char = ""
+            conn.meta = {}
             await self.room_broadcast(room)
             await self.notify_friends(a)
         elif t == "room_join":
@@ -455,6 +456,7 @@ class Server:
             conn.slot = free[0]
             conn.ready = False
             conn.char = ""
+            conn.meta = {}
             room.slots[conn.slot] = conn
             await self.room_broadcast(room)
             await self.notify_friends(a)
@@ -468,10 +470,12 @@ class Server:
                     conn.char = str(m["char"])[:40]
                 if "ready" in m:
                     conn.ready = bool(m["ready"])
+                if isinstance(m.get("meta"), dict) and len(json.dumps(m["meta"])) < 2000:
+                    conn.meta = m["meta"]
                 await self.room_broadcast(conn.room)
         elif t == "room_state":
             # host only: lobby / playing
-            if conn.room and conn.slot == 0:
+            if conn.room and conn.slot == conn.room.host:
                 conn.room.state = "playing" if m.get("state") == "playing" else "lobby"
                 await self.room_broadcast(conn.room)
         elif t == "room_msg":
