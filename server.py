@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -193,14 +194,54 @@ class Room:
 
 # ---------------------------------------------------------------- server
 
+GIFT_ITEM_KEYS = ("crystals", "char", "copies", "fragments", "def_fragments")
+
+
 class Server:
-    def __init__(self, store):
+    def __init__(self, store, admin_key=""):
         self.store = store
+        self.admin_key = admin_key      # gifts can only be sent with this (set ADMIN_KEY on the host)
+        self.gifts = {}                 # gift id -> signed gift
         self.online = {}       # friend code -> Conn
         self.rooms = {}        # room code -> Room
         self.seen = set()      # codes that have signed in since the server started
         self.waiting = {}      # code -> set of codes that sent it a request before it signed in
         self.ghosts = {}       # code -> {name, avatar} remembered by friends' games, for players not seen yet
+
+    # -- gifts: signed with the admin key so games can keep copies (a free host forgets its files)
+    # and hand them back after a restart without anyone being able to make their own.
+    @staticmethod
+    def _norm(v):
+        # games read every number back as a float (500 -> 500.0): sign whole numbers as ints
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        if isinstance(v, dict):
+            return {k: Server._norm(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [Server._norm(x) for x in v]
+        return v
+
+    def gift_sig(self, g):
+        body = json.dumps(self._norm({k: g.get(k) for k in ("id", "to", "items", "msg", "time", "expires")}), sort_keys=True)
+        return hmac.new(self.admin_key.encode(), body.encode(), hashlib.sha256).hexdigest()
+
+    def gift_ok(self, g):
+        if not self.admin_key or not isinstance(g, dict) or not isinstance(g.get("sig"), str):
+            return False
+        if float(g.get("expires", 0)) < time.time():
+            return False
+        return hmac.compare_digest(self.gift_sig(g), g["sig"])
+
+    def gifts_for(self, code):
+        return [g for g in self.gifts.values()
+                if g["expires"] >= time.time() and (g["to"] == "all" or code in g["to"])]
+
+    async def push_gifts(self, conn, also_sent=False):
+        a = conn.account
+        out = self.gifts_for(a["code"])
+        if also_sent:   # the admin's game keeps every gift (so it can restore them all)
+            out = [g for g in self.gifts.values() if g["expires"] >= time.time()]
+        await conn.send({"t": "gifts", "gifts": out})
 
     # -- helpers
     def friend_entry(self, code):
@@ -332,7 +373,12 @@ class Server:
                 a["profile"] = m["profile"]
             a["last_seen"] = time.time()
             self.store.mark()
-            await conn.send({"t": "welcome", "code": a["code"]})
+            for g in m.get("gifts", []) or []:
+                if self.gift_ok(g) and g["id"] not in self.gifts:
+                    self.gifts[g["id"]] = g
+            conn.is_admin = bool(self.admin_key) and hmac.compare_digest(str(m.get("admin_key", "")), self.admin_key)
+            await conn.send({"t": "welcome", "code": a["code"], "admin": conn.is_admin})
+            await self.push_gifts(conn, conn.is_admin)
             await self.push_friends(conn)
             await self.notify_friends(a)
             return
@@ -498,6 +544,38 @@ class Server:
             await conn.send({"t": "notice", "msg": "Invite sent."})
         elif t == "ping":
             await conn.send({"t": "pong", "time": m.get("time")})
+        elif t == "admin_login":
+            conn.is_admin = bool(self.admin_key) and hmac.compare_digest(str(m.get("key", "")), self.admin_key)
+            await conn.send({"t": "admin", "ok": conn.is_admin,
+                             "msg": "Admin on." if conn.is_admin else ("Wrong admin password." if self.admin_key else "This server has no ADMIN_KEY set.")})
+            if conn.is_admin:
+                await self.push_gifts(conn, True)
+        elif t == "gift_send":
+            if not getattr(conn, "is_admin", False):
+                await conn.send({"t": "notice", "msg": "Only the admin can send gifts."})
+                return
+            items = m.get("items", {})
+            if not isinstance(items, dict):
+                return
+            items = {k: items[k] for k in GIFT_ITEM_KEYS if k in items}
+            to = m.get("to", "all")
+            if to != "all":
+                to = sorted({str(c).upper().strip() for c in (to or []) if len(str(c).strip()) == 9})
+                if not to:
+                    await conn.send({"t": "notice", "msg": "Pick at least one player."})
+                    return
+            days = max(1, min(365, int(m.get("days", 30))))
+            g = {"id": secrets.token_hex(8), "to": to, "items": items, "msg": str(m.get("msg", ""))[:200],
+                 "time": int(time.time()), "expires": int(time.time() + days * 86400)}
+            g["sig"] = self.gift_sig(g)
+            self.gifts[g["id"]] = g
+            n = 0
+            for code, c in list(self.online.items()):
+                if to == "all" or code in to or getattr(c, "is_admin", False):
+                    await self.push_gifts(c, getattr(c, "is_admin", False))
+                    if to == "all" or code in to:
+                        n += 1
+            await conn.send({"t": "notice", "msg": "Gift sent! (%d online now; everyone else gets it when they log in)" % n})
 
     async def relay(self, conn, data):
         room = conn.room
@@ -558,12 +636,14 @@ async def main():
     ap = argparse.ArgumentParser(description="Anime Survivors online server")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8765)))   # hosts like Render set PORT
+    ap.add_argument("--admin-key", default=os.environ.get("ADMIN_KEY", ""), help="password for sending gifts (or set ADMIN_KEY)")
     ap.add_argument("--data", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
     args = ap.parse_args()
-    srv = Server(Store(args.data))
+    srv = Server(Store(args.data), args.admin_key)
     server = await asyncio.start_server(srv.client, args.host, args.port, limit=MAX_MSG + 1024)
     asyncio.ensure_future(srv.saver())
-    print("Anime Survivors server listening on %s:%d (data in %s)" % (args.host, args.port, args.data), flush=True)
+    print("Anime Survivors server listening on %s:%d (data in %s)%s" % (args.host, args.port, args.data,
+          "" if args.admin_key else "  [no ADMIN_KEY: gifts off]"), flush=True)
     try:
         async with server:
             await server.serve_forever()
