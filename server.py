@@ -194,7 +194,7 @@ class Room:
 
 # ---------------------------------------------------------------- server
 
-GIFT_ITEM_KEYS = ("crystals", "char", "copies", "fragments", "def_fragments")
+GIFT_ITEM_KEYS = ("crystals", "char", "copies", "chars", "fragments", "def_fragments")
 
 
 class Server:
@@ -558,6 +558,9 @@ class Server:
             if not isinstance(items, dict):
                 return
             items = {k: items[k] for k in GIFT_ITEM_KEYS if k in items}
+            if "chars" in items:
+                ch = items["chars"]
+                items["chars"] = {str(k)[:40]: max(1, min(60, int(v))) for k, v in list(ch.items())[:40]} if isinstance(ch, dict) else {}
             to = m.get("to", "all")
             if to != "all":
                 to = sorted({str(c).upper().strip() for c in (to or []) if len(str(c).strip()) == 9})
