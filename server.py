@@ -255,6 +255,7 @@ class Server:
         c = self.online.get(code)
         return {"code": code, "name": a["name"], "avatar": a["profile"].get("avatar", ""),
                 "title": a["profile"].get("title", ""), "online": c is not None,
+                "activity": getattr(c, "activity", "") if c else "",
                 "in_room": c.room.code if (c and c.room) else "", "last_seen": a.get("last_seen", 0)}
 
     def restore(self, a, m):
@@ -377,6 +378,7 @@ class Server:
                 if self.gift_ok(g) and g["id"] not in self.gifts:
                     self.gifts[g["id"]] = g
             conn.is_admin = bool(self.admin_key) and hmac.compare_digest(str(m.get("admin_key", "")), self.admin_key)
+            conn.activity = str(m.get("activity", "Main menu"))[:60]
             await conn.send({"t": "welcome", "code": a["code"], "admin": conn.is_admin})
             await self.push_gifts(conn, conn.is_admin)
             await self.push_friends(conn)
@@ -544,6 +546,9 @@ class Server:
             await conn.send({"t": "notice", "msg": "Invite sent."})
         elif t == "ping":
             await conn.send({"t": "pong", "time": m.get("time")})
+        elif t == "status":
+            conn.activity = str(m.get("activity", ""))[:60]
+            await self.notify_friends(a)
         elif t == "admin_login":
             conn.is_admin = bool(self.admin_key) and hmac.compare_digest(str(m.get("key", "")), self.admin_key)
             await conn.send({"t": "admin", "ok": conn.is_admin,
