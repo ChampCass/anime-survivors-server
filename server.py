@@ -309,6 +309,61 @@ class Server:
                          "incoming": [e for e in (self.friend_entry(c) for c in a["req_in"]) if e],
                          "outgoing": [e for e in (self.friend_entry(c) for c in a["req_out"]) if e]})
 
+    async def merge_accounts(self, keep, dup):
+        """A player lost their game data and came back as a new account (dup): give that player's game
+        their old friend code (keep) back, with the old friends plus anyone they've added since."""
+        if len(keep) != 9 or len(dup) != 9 or keep == dup:
+            return "Type both friend codes (like ABCD-1234)."
+        tok_new = self.store.by_code.get(dup)
+        if tok_new is None:
+            return "No account has the code %s (they need to be online once since the server restarted)." % dup
+        a_new = self.store.accounts[tok_new]
+        a_old = self.store.account_by_code(keep)
+        friends = set(a_new["friends"])
+        req_in, req_out = set(a_new["req_in"]), set(a_new["req_out"])
+        if a_old is not None:
+            friends |= set(a_old["friends"])
+            req_in |= set(a_old["req_in"])
+            req_out |= set(a_old["req_out"])
+            tok_old = self.store.by_code[keep]
+            if tok_old != tok_new:
+                del self.store.accounts[tok_old]
+        # anyone who still lists the old code is a friend too
+        for a in self.store.accounts.values():
+            if keep in a["friends"]:
+                friends.add(a["code"])
+        a_new["code"] = keep
+        if a_old is not None:
+            a_new["name"] = a_new.get("name") or a_old.get("name", "Player")
+        friends.discard(keep); friends.discard(dup)
+        a_new["friends"] = sorted(friends)
+        a_new["req_in"] = sorted(req_in - friends - {keep, dup})
+        a_new["req_out"] = sorted(req_out - friends - {keep, dup})
+        self.store.by_code.pop(dup, None)
+        self.store.by_code[keep] = tok_new
+        # everyone else: the duplicate's code becomes the old one
+        for a in self.store.accounts.values():
+            if a is a_new:
+                continue
+            for key in ("friends", "req_in", "req_out"):
+                lst = [keep if c == dup else c for c in a[key]]
+                a[key] = list(dict.fromkeys(lst))
+            if a["code"] in friends and keep not in a["friends"]:
+                a["friends"].append(keep)
+        self.ghosts.pop(keep, None)
+        self.seen.add(keep)
+        self.store.mark()
+        # the player reconnects and picks up the old code; their friends refresh
+        c = self.online.pop(dup, None)
+        if c is not None:
+            await c.send({"t": "reconnect", "msg": "Your old account (%s) was restored!" % keep})
+            c.closed = True
+        for code in a_new["friends"]:
+            fc = self.online.get(code)
+            if fc:
+                await self.push_friends(fc)
+        return "Merged: %s now has the code %s again, with %d friends." % (a_new.get("name", "Player"), keep, len(a_new["friends"]))
+
     async def notify_friends(self, account):
         """Tell this account's online friends to refresh (presence or name changed)."""
         for code in account["friends"]:
@@ -555,6 +610,11 @@ class Server:
                              "msg": "Admin on." if conn.is_admin else ("Wrong admin password." if self.admin_key else "This server has no ADMIN_KEY set.")})
             if conn.is_admin:
                 await self.push_gifts(conn, True)
+        elif t == "admin_merge":
+            if not getattr(conn, "is_admin", False):
+                await conn.send({"t": "notice", "msg": "Only the admin can merge accounts."})
+                return
+            await conn.send({"t": "notice", "msg": await self.merge_accounts(str(m.get("keep", "")).upper().strip(), str(m.get("from", "")).upper().strip())})
         elif t == "gift_send":
             if not getattr(conn, "is_admin", False):
                 await conn.send({"t": "notice", "msg": "Only the admin can send gifts."})
